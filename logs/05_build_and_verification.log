@@ -1,0 +1,155 @@
+================================================================================
+LOG 05 - BUILD, FIXES AND VERIFICATION
+================================================================================
+Date        : 2026-11-26
+
+--------------------------------------------------------------------------------
+1. BUILD COMMAND
+--------------------------------------------------------------------------------
+  cd kacchiOS/src
+  make clean && make
+
+Final object list:
+  boot.o context_switch.o kernel.o serial.o string.o memory.o process.o
+  scheduler.o  ->  kernel.elf
+
+Final `make` output: no C warnings; only the pre-existing linker note that the
+LOAD segment is RWX (expected for a tiny monolithic kernel with no paging).
+
+Binary facts:
+  ELF type EXEC, entry 0x10000c, .text ~15 KB, .bss ~1.07 MB (1 MiB heap +
+  32 KiB stacks + small globals). Fits comfortably in QEMU's 64 MB RAM.
+
+--------------------------------------------------------------------------------
+2. ISSUES FOUND AND FIXED DURING THE BUILD
+--------------------------------------------------------------------------------
+(a) `typedef ... bool;` failed: the host GCC defaults to C23, where `bool` is a
+    reserved keyword ("two or more data types in declaration specifiers").
+    Fix: renamed the project type to `bool_t` in types.h and all users. This
+    also makes the build independent of -std= choices.
+
+(b) Position-independent code: the toolchain's default produced PIC-style
+    GOT/`__x86.get_pc_thunk` references even though the kernel is linked at a
+    fixed address. Fix: added `-fno-pic -fno-pie` to CFLAGS. Verified with
+    `nm kernel.elf | grep get_pc_thunk` -> no matches, and ELF type is EXEC.
+
+(c) Initial process frame order: the first draft pushed registers in the wrong
+    order, which would have made context_switch() pop the return address into
+    EDI and RET to address 0. Fix: reversed the pushes so the saved layout is
+    EDI (lowest), ESI, EBX, EBP, return address (highest), matching the pop/ret
+    sequence in context_switch.S. The header comment in process.c documents it.
+
+(d) A host harness initially "failed" a heap-restoration check. Investigation
+    showed two harness bugs, not kernel bugs:
+      - printf arguments are evaluated in unspecified order, so
+        printf("...", process_create(...), mem_free()) read the free count
+        before the create ran.
+      - the 64-bit host truncated `uint32_t` pointer casts in stack_free();
+        the real kernel is -m32 and does not have this problem.
+    A corrected harness (probe2) passed all checks.
+
+--------------------------------------------------------------------------------
+3. HOST-SIDE TEST HARNESS RESULTS
+--------------------------------------------------------------------------------
+QEMU is not installed and cannot be installed without sudo, so runtime boot
+testing was replaced by compiling the pure-C modules on the host with stub
+serial functions and a stub context_switch().
+
+Heap allocator test (test_mem.c):
+  - 3 x 100-byte allocations returned non-overlapping, ascending pointers.
+  - Freeing the middle block and requesting 80 bytes returned the SAME pointer
+    (best-fit reuse) while leaving a neighbouring block's data intact.
+  - Freeing all three blocks restored the free count to its initial value and
+    coalesced the free list back to exactly 1 block.
+  Result: ALLOCATOR OK (exit 0).
+
+Process/scheduler logic test (probe2.c):
+  - pids 1, 2, 3 assigned; heap free count fell by one 256-byte block each
+    time (32-byte host header + 256 payload = 288, as expected on 64-bit).
+  - ipc_send filled the target mailbox; process_block/unblock transitions
+    were correct; scheduler_set_quantum(7)/get returned 7.
+  - terminate + reap of process 1 restored the free count to the value after
+    two allocations; reaping all three restored it to the initial value with
+    1 free block and 0 active processes.
+  Result: exit 0, all assertions satisfied.
+
+--------------------------------------------------------------------------------
+3b. REVISION: SIMPLIFICATION PASS (2026-12-04)
+--------------------------------------------------------------------------------
+The memory manager, scheduler and process table were simplified without losing
+any checklist item. This section records what changed and why.
+
+MEMORY (src/memory.c/.h)
+  Before: boundary-tag blocks with a magic word and is_free flag, a doubly
+  linked address-ordered list, and a SEPARATE bitmap pool for stacks.
+  After : ONE free list over the same 1 MiB region. Every block carries an
+  8-byte {size,next} header (allocated blocks keep theirs, so kfree(ptr) can
+  recover the size). kmalloc is best fit + split; kfree merges with a free
+  neighbour on both sides. stack_alloc() is last fit: it carves a 4 KiB frame
+  off the TOP of the highest free block, so stacks and heap grow towards each
+  other from opposite ends of the region. Stack slots no longer need a bitmap.
+  Public API renamed mem_heap_* -> mem_total/mem_used/mem_free and the unused
+  mem_free_block_count() removed.
+  Verified by a freestanding host harness: 20 checks, 0 failures (allocation,
+  non-overlap, alignment, best-fit reuse, split/coalesce, double-free and
+  foreign-pointer rejection, stack round-trip, kcalloc zeroing, OOM, and big
+  allocation after fragmentation).
+
+SCHEDULER (src/scheduler.c)
+  Before: pick_next tracked chosen/wrap scores and a static `last_pid` carried
+  between calls to break ties "smallest pid after the last dispatched".
+  After : pick_next is a single pass that keeps the highest effective priority
+  and breaks ties toward the lowest pid; `last_pid` is gone. Rotation is a
+  consequence of aging (winner's age resets, waiters keep climbing), so no
+  cursor state is needed.
+  Bug fixed: the old loops used process_get(i + 1), i.e. pids 1..8. Pids are
+  monotonic and never reused, so after the table had recycled a process with
+  pid 9+ was invisible to the scheduler. Loops now walk slots via the new
+  process_at(slot), and the aging loop likewise.
+  Verified by a host harness: pid 9 is found by slot and by pid, the slot scan
+  sees it, and aging still lifts idle (priority 1) above priority-7 workers.
+
+PROCESS (src/process.c/.h)
+  Added process_at(slot); removed the unused heap_size field. No behavioural
+  change to creation, states, termination or IPC.
+
+BUILD after the pass: `make clean && make` completes with no C warnings; the
+only linker note is the pre-existing RWX LOAD-segment warning.
+
+--------------------------------------------------------------------------------
+3c. RUNTIME BUG FOUND IN QEMU (2026-12-04)
+--------------------------------------------------------------------------------
+QEMU 11.1.4 was installed, so the kernel could finally be booted, and it crashed
+immediately (#UD, invalid opcode) before printing anything.
+
+Cause: gcc compiles memset() with SSE2 instructions (movd/punpcklbw/pshufd),
+but the CPU starts with SSE disabled and boot.S never enabled it. The first
+process_create() -> kcalloc() -> memset() therefore faulted. The earlier host
+harnesses did not catch this because the host CPU already had SSE enabled.
+
+Fix (src/boot.S): before the BSS clear, set CR4.OSFXSR and CR4.OSXMMEXCPT
+(CR4 |= 0x600) so the XMM registers are usable, and clear CR0.EM / set CR0.MP
+for a sane FPU configuration. Verified by booting: the banner, three worker
+processes, the idle shell and every demo command now run correctly.
+
+Also fixed in this pass: the `ps` name column was padded to 23 characters
+instead of 13, which misaligned the table; and scheduler_dump() still printed
+"round-robin ties" after the policy was described as lowest-pid tie-break.
+
+--------------------------------------------------------------------------------
+4. STATIC CHECKS
+--------------------------------------------------------------------------------
+  objdump -d context_switch.o  - verified push/pop/ret ordering.
+  readelf -h/-l kernel.elf     - verified EXEC type, 1 MB load address, entry.
+  nm kernel.elf                - verified all public symbols exist and there
+                                 are no unresolved PIC thunks.
+
+--------------------------------------------------------------------------------
+5. HOW TO DO THE REAL RUNTIME TEST
+--------------------------------------------------------------------------------
+On a machine with QEMU installed:
+  cd kacchiOS/src
+  make run
+Then in the serial console try: help, ps, mem, sched, create delta, quantum 1,
+block 1, unblock 1, msg 2 hello, kill 2, ps, mem.
+See docs/Project_Report.md for the full demo script.

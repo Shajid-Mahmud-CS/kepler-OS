@@ -1,0 +1,137 @@
+================================================================================
+LOG 02 - PROCESS MANAGER (process.c / process.h)
+================================================================================
+Date        : 2026-11-26
+Checklist   : Process table, creation, state transition, termination (must),
+              utility functions (good), more states + IPC (bonus).
+
+--------------------------------------------------------------------------------
+1. WHAT THIS PART DOES
+--------------------------------------------------------------------------------
+The process manager defines the PCB (process control block), a fixed table of
+8 PCB slots, one separate idle PCB (pid 0, the "null" process), and all
+lifecycle operations:
+
+  process_init, process_create, process_terminate, process_reap,
+  process_set_state, process_block, process_unblock,
+  process_get, process_get_current, process_set_current,
+  process_state_name, process_count_state, process_count_active, process_dump,
+  ipc_send, ipc_recv, ipc_pending.
+
+--------------------------------------------------------------------------------
+2. WHY A FIXED TABLE AND THIS PCB LAYOUT
+--------------------------------------------------------------------------------
+(a) Fixed table instead of a linked list of dynamically allocated PCBs.
+    The number of stacks is already fixed (8), so a PCB array indexed by slot
+    is the simplest structure that cannot itself fragment or fail to allocate.
+    A `bool_t in_use` flag distinguishes a live slot from a free one; `pid == 0`
+    is reserved for idle, and `next_pid` hands out 1, 2, 3, ... monotonically.
+
+(b) The PCB holds both management data and scheduling data.
+    priority, age and quantum_left live in the PCB so the scheduler can make
+    decisions without a second table. heap and stack_top record
+    exactly what the memory manager gave this process, which is what makes
+    "free all memory when a process terminates" possible.
+
+(c) States: CURRENT, READY, BLOCKED, TERMINATED.
+    The brief requires CURRENT / READY / TERMINATED. BLOCKED was added as the
+    "more states" bonus and is exercised by the shell's block/unblock commands.
+    BLOCKED processes are skipped by the scheduler but still accrue aging
+    credit, so an unblocked process is not starved.
+
+--------------------------------------------------------------------------------
+3. IMPLEMENTATION WALKTHROUGH
+--------------------------------------------------------------------------------
+process_init()
+  Zeroes the table and prepares the idle PCB: pid 0, name "null", state
+  CURRENT, base priority 1, no heap/stack (it runs on boot.S's 16 KiB stack).
+  Sets `current = &idle`.
+
+process_create(name, entry, priority)
+  1. Find the first slot with in_use == 0; fail if none.
+  2. stack_alloc() reserves a 4 KiB frame; fail if the pool is exhausted.
+  3. kmalloc(PROC_HEAP_SIZE) reserves the process heap; if this fails the
+     stack reservation is rolled back with stack_free - no partial allocation.
+  4. Fill the PCB: name (bounded copy), entry function, state READY, priority
+     clamped to 1..7, age 0, quantum 0 (the scheduler sets it on dispatch),
+     exit_code 0, reap_pending 0, empty IPC mailbox.
+  5. Fabricate an initial context on top of the stack:
+
+        high: [ ret = process_trampoline ]
+              [ ebp = 0 ] [ ebx = 0 ] [ esi = 0 ]
+        low : [ edi = 0 ]  <- esp stored in pcb->esp
+
+     This exact order matters: context_switch() pops EDI, ESI, EBX, EBP and
+     then RETs, so EDI must be at the lowest address. An earlier draft had the
+     order reversed and was corrected before the final build.
+
+process_trampoline() (static)
+  Called when a brand-new process is first dispatched. It runs the entry
+  function and, if that function ever returns, terminates the process and
+  yields so its stack can be reaped. Worker processes loop forever, so normal
+  termination is driven by the shell's `kill <pid>` command instead.
+
+process_terminate(pid)
+  Marks the PCB TERMINATED, sets exit_code and sets reap_pending. Crucially it
+  does NOT free the stack immediately and does NOT change `current`:
+    - A process may terminate itself while still executing on that very stack.
+      Freeing it at that instant would hand the frame to another process before
+      we leave it.
+    - Leaving `current` alone lets the scheduler perform one final switch away
+      from the dying context.
+  Deferred freeing is the central safety decision of this module.
+
+process_reap()
+  Called by the scheduler AFTER context_switch() returns in the NEW context.
+  For every TERMINATED + reap_pending PCB it frees the heap with kfree(), the
+  stack with stack_free(), then zeroes the PCB so the slot can be reused.
+
+State helpers
+  process_set_state validates the pid and refuses to revive TERMINATED PCBs.
+  process_block refuses to block the CURRENT process (it cannot block itself
+  from the shell, which runs in the idle context) and process_unblock gives
+  the process a fresh age of 0 when it becomes READY again.
+
+Utility functions (the "good to have" row)
+  process_get(pid) scans the table; process_get/set_current expose the running
+  context; process_state_name maps states to strings; process_count_state and
+  process_count_active support queries; process_dump prints a formatted table
+  with pid, name, state, priority, age, quantum and pending mail.
+
+IPC (bonus)
+  Each PCB has 4 mail slots of 32 bytes. ipc_send() copies a bounded message
+  into the target's mailbox (circular head, count used); ipc_recv() reads a
+  message for the CURRENT process; ipc_pending() reports queue depth. Full
+  mailboxes return -1 instead of overwriting. The demo shell's `msg <pid> ...`
+  command and worker processes' receive-on-each-turn exercise this path.
+
+process_at(slot)
+  Returns the PCB in a table slot. Pids are monotonic and never reused, so the
+  scheduler must not assume pid == slot + 1; it walks slots with this call.
+  process_get(pid) still does the pid -> PCB lookup for the shell.
+
+--------------------------------------------------------------------------------
+4. CHECKLIST MAPPING
+--------------------------------------------------------------------------------
+  Process table ............... process_table[8] + idle_pcb
+  Process creation ............ process_create() (allocates stack AND heap)
+  State transition ............ process_set_state/block/unblock
+  Process termination ......... process_terminate() + process_reap()
+  Utility functions ........... process_get/current/count/dump/state_name
+  More states ................. PROC_BLOCKED
+  IPC ......................... bounded per-process mailbox
+
+--------------------------------------------------------------------------------
+5. FILES
+--------------------------------------------------------------------------------
+  src/process.h - PCB, states, public API
+  src/process.c - lifecycle, states, utilities, IPC, trampoline
+
+--------------------------------------------------------------------------------
+6. VERIFICATION
+--------------------------------------------------------------------------------
+  * Compiles cleanly with -Wall -Wextra.
+  * Host harness (log 05) confirmed: pids 1,2,3 assigned; three READY processes
+    counted; block/unblock transitions correct; IPC send increments the queue;
+    terminate + reap returns the slot, frees the heap and restores the heap's
+    free-byte count to its original value.

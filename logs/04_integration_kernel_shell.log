@@ -1,0 +1,95 @@
+================================================================================
+LOG 04 - INTEGRATION: KERNEL BOOT FLOW AND DEMO SHELL
+================================================================================
+Date        : 2026-11-26
+Scope       : Wiring the three components together in kernel.c and exposing a
+              small command shell so each requirement can be demonstrated live.
+
+--------------------------------------------------------------------------------
+1. WHY KERNEL.C WAS REWRITTEN
+--------------------------------------------------------------------------------
+The original kmain was the Null Process: a prompt loop that echoed typed text.
+With three new components, kmain had to become the integration point:
+
+  serial_init -> mem_init -> scheduler_init
+  -> create demo processes -> scheduler_start()
+  -> idle shell loop (the Null Process, now pid 0)
+
+Keeping the shell in the idle process preserves the original "null process"
+idea while making process switching observable.
+
+--------------------------------------------------------------------------------
+2. WHAT HAPPENS AT BOOT (step by step)
+--------------------------------------------------------------------------------
+  boot.S        clears .bss (including the 1 MiB memory region), sets the
+                16 KiB boot stack, calls kmain.
+  kmain         initialises COM1, the heap and the process/scheduler manager.
+  kmain         creates three demo workers: alpha (prio 1), beta (prio 2),
+                gamma (prio 1). Different base priorities make aging visible.
+  scheduler_start() switches away from idle to the highest-priority worker.
+  workers       print "[name#n] running", check their mailbox, then yield.
+  idle          is eventually dispatched again; kmain prints "idle shell ready"
+                and enters the prompt loop. Every command ends with a yield.
+
+--------------------------------------------------------------------------------
+3. THE WORKER BODY - WHY IT USES THE PROCESS HEAP
+--------------------------------------------------------------------------------
+worker_entry() obtains its own PCB with process_get_current() and treats the
+first word of its 256-byte heap block as a private run counter:
+
+    uint32_t *runs = (uint32_t *)self->heap;
+
+This is a small but deliberate demonstration of two requirements at once:
+  * each process owns heap memory allocated by the memory manager;
+  * that memory is private to the process (its own counter, no globals).
+The worker also calls ipc_recv() each turn, so messages sent with `msg` appear
+inline with that process's output.
+
+--------------------------------------------------------------------------------
+4. SHELL COMMANDS AND WHAT THEY PROVE
+--------------------------------------------------------------------------------
+  help              lists commands.
+  ps                prints the process table -> process table + states + AGE.
+  mem               prints heap total/used/free and the stack frame size
+                    -> memory manager allocation/deallocation.
+  sched             prints policy, quantum and queue counts -> scheduler.
+  create <name>     calls process_create -> stack + heap allocation.
+  kill <pid>        calls process_terminate; the following yield reaps it, so
+                    `mem` and `ps` show the memory and slot returned.
+  block / unblock   demonstrates the extra BLOCKED state and aging.
+  quantum <n>       runtime-configurable time quantum.
+  msg <pid> <text>  bonus IPC mailbox send.
+  yield             forces an immediate context switch.
+  clear             scrolls the serial console.
+
+--------------------------------------------------------------------------------
+5. PARSING CHOICES
+--------------------------------------------------------------------------------
+The kernel has no libc, so the shell uses two tiny helpers written in kernel.c:
+  next_token()  splits the input buffer in place on spaces (NUL-terminates).
+  str_to_uint() parses a decimal pid/quantum without strtol.
+No dynamic buffers are used: the line is capped at MAX_INPUT (128) characters
+and process names are bounded by strncpy to PROC_NAME_LEN-1.
+
+--------------------------------------------------------------------------------
+6. FILES TOUCHED
+--------------------------------------------------------------------------------
+  src/kernel.c   - rewritten integration + shell + worker process
+  src/Makefile   - OBJS extended with memory.o, process.o, scheduler.o and
+                   context_switch.o; -fno-pic -fno-pie added for a fixed-address
+                   kernel (see log 05).
+
+--------------------------------------------------------------------------------
+7. EXPECTED SERIAL OUTPUT (excerpt)
+--------------------------------------------------------------------------------
+  Starting scheduler...
+  [beta#1] running
+  [beta#2] running
+  [beta#3] running
+  [alpha#1] running
+  ...
+  idle shell ready - type 'help' for commands
+  kacchiOS>
+  kacchiOS> ps
+   PID  NAME          STATE      PRI AGE Q  MAIL
+   ...

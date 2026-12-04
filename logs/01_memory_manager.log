@@ -1,0 +1,137 @@
+================================================================================
+LOG 01 - MEMORY MANAGER (memory.c / memory.h)
+================================================================================
+Date        : 2026-11-26
+Checklist   : Stack + heap allocation (must), deallocation (good to have),
+              optimized allocation (bonus).
+
+--------------------------------------------------------------------------------
+1. WHAT THIS PART DOES
+--------------------------------------------------------------------------------
+The memory manager owns one free list over a single 1 MiB byte array in .bss.
+Heap blocks and process stacks both come out of that list - the heap grows up
+from the bottom, stacks are carved off the top. Each process receives a
+256-byte heap block at creation, so it can keep private data.
+
+Public API in memory.h:
+  mem_init, kmalloc, kfree, kcalloc,
+  mem_total, mem_used, mem_free, mem_dump,
+  stack_alloc, stack_free.
+
+--------------------------------------------------------------------------------
+2. WHY THE DESIGN LOOKS LIKE THIS
+--------------------------------------------------------------------------------
+(a) Static storage instead of a bootloader memory map.
+    boot.S uses a multiboot header with flags = 0, so no memory map is passed
+    to the kernel. Rather than guessing RAM size, a fixed 1 MiB array lives in
+    .bss. The boot code already zeroes .bss, so no extra initialisation pass is
+    needed, and addresses are compile-time constants - ideal for a fixed
+    1 MB-linked kernel.
+
+(b) One list, one header, one rule.
+    Every block - allocated or free - begins with an 8-byte header:
+
+        struct memblk { uint32_t size; struct memblk *next; }
+        payload starts at (uint8_t*)block + sizeof(struct memblk)
+
+    `size` counts the WHOLE block including the header and is always a
+    multiple of 8. Keeping the header on allocated blocks is what lets
+    kfree(ptr) find the size with no help from the caller and no side table.
+
+(c) Address-sorted free list.
+    The list is kept sorted by address. That makes coalescing a local
+    operation: when a block is freed, the free physical neighbour (if any) is
+    exactly the next or previous list entry, so merging needs no search of the
+    whole list.
+
+(d) Best fit, not first fit (the "optimized allocation" bonus).
+    kmalloc scans the list and takes the smallest block that is big enough. It
+    costs a few extra comparisons but leaves large blocks intact for large
+    requests, which reduces fragmentation in a tiny, long-running kernel.
+
+(e) Split only when it is worth it.
+    A block is split only if the remainder is at least MIN_BLOCK (8) bytes;
+    otherwise the whole block is handed over. This avoids creating a useless
+    microscopic free block.
+
+(f) Frees are defensive.
+    kfree(NULL) returns immediately. A pointer outside the region, or one
+    whose header is misaligned, is ignored. A block already on the free list
+    is ignored too, so a double free is harmless.
+
+(g) Stacks come from the top of the same list.
+    Context switching requires each process to own a stack. Instead of a
+    separate pool, stack_alloc() takes the HIGHEST free block and carves a
+    4 KiB frame off its top; the remainder stays on the list. It returns one
+    past the end of the frame because x86 stacks grow down. stack_free()
+    recovers the frame header by subtracting one frame size from that top
+    pointer and hands the block back to kfree().
+
+--------------------------------------------------------------------------------
+3. IMPLEMENTATION WALKTHROUGH (function by function)
+--------------------------------------------------------------------------------
+mem_init()
+  Turns the whole region into one free block of size HEAP_SIZE and makes it
+  the only entry of free_list.
+
+kmalloc(size)
+  1. Round the request up to 8 bytes and add HDR_SIZE; clamp to MIN_BLOCK.
+  2. Best fit: keep the smallest free block whose size is >= that total.
+  3. Remove the chosen block from the free list.
+  4. Split it: the head becomes the allocation, the tail (if at least
+     MIN_BLOCK bytes) goes back on the free list.
+  5. Return head + HDR_SIZE, the payload pointer.
+
+kfree(ptr)
+  1. Recover the header = ptr - HDR_SIZE; reject NULL, out-of-region,
+     misaligned and double frees.
+  2. Walk the sorted list to the insertion point and link the block in.
+  3. If the physically following block is on the list and starts where this
+     one ends, merge it in.
+  4. If the physically preceding block is on the list and ends where this one
+     starts, merge this block into it.
+  Result: repeated alloc/free cycles always converge back to one big block.
+
+kcalloc(count,size)
+  kmalloc + memset(0). Used anywhere zeroed memory is desirable.
+
+mem_free() / mem_used()
+  Free bytes are the sum of block sizes on the free list. used = HEAP_SIZE -
+  free. This accounting was verified with the host harness (log 05).
+
+mem_dump()
+  Prints total/used/free bytes and the stack frame size over the serial port;
+  reachable from the shell with the `mem` command.
+
+stack_alloc() / stack_free()
+  stack_alloc takes the last (highest) fitting free block, carves a frame of
+  PROC_STACK_SIZE + HDR_SIZE off its top and returns the address just past the
+  frame. stack_free subtracts one frame size to recover the header and calls
+  kfree() on the payload.
+
+--------------------------------------------------------------------------------
+4. CHECKLIST MAPPING
+--------------------------------------------------------------------------------
+  Stack allocation ............ stack_alloc()  (4 KiB frame from block top)
+  Heap allocation ............. kmalloc(), kcalloc()
+  Stack deallocation .......... stack_free()   (called by process_reap)
+  Heap deallocation ........... kfree()        (called by process_reap)
+  Optimized allocation ........ best fit + splitting + two-sided coalescing
+
+--------------------------------------------------------------------------------
+5. FILES
+--------------------------------------------------------------------------------
+  src/memory.h - public interface
+  src/memory.c - allocator and stack pool implementation
+
+--------------------------------------------------------------------------------
+6. VERIFICATION
+--------------------------------------------------------------------------------
+  * `make` compiles memory.c with -Wall -Wextra and no warnings.
+  * Freestanding host harness ran 20 allocator checks: allocation succeeds and
+    is non-overlapping and 8-byte aligned; best-fit reuse returns the freed
+    block; neighbours stay intact; free-all restores the full 1 MiB and one
+    block; stack alloc/free round-trips; double free and foreign pointers are
+    ignored; kcalloc zeroes; oversized requests are rejected; coalescing
+    allows a large allocation after fragmentation.
+  Full details in logs/05_build_and_verification.log.

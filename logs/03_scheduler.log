@@ -1,0 +1,137 @@
+================================================================================
+LOG 03 - SCHEDULER (scheduler.c / scheduler.h / context_switch.S)
+================================================================================
+Date        : 2026-11-26
+Checklist   : Clear policy + context switch (must), configurable quantum (good),
+              aging (bonus).
+
+--------------------------------------------------------------------------------
+1. WHAT THIS PART DOES
+--------------------------------------------------------------------------------
+The scheduler decides which process runs next and performs the actual context
+switch. Public API:
+
+  scheduler_init, scheduler_start, scheduler_yield,
+  scheduler_set_quantum, scheduler_get_quantum, scheduler_dump
+
+The switch itself is the small assembly routine context_switch(old_esp_slot,
+new_esp) in context_switch.S.
+
+--------------------------------------------------------------------------------
+2. WHY THIS POLICY
+--------------------------------------------------------------------------------
+(a) Priority + aging with round-robin tie-breaking.
+    Plain round robin would ignore the priority field already present in the
+    PCB. Plain priority scheduling would starve low-priority processes. The
+    chosen policy computes:
+
+        effective_priority = base priority + age
+
+    and dispatches the runnable process with the highest value. Ties go to
+    the lowest pid. Round-robin behaviour falls out of aging rather than an
+    explicit cursor: the dispatched process's age resets to 0 while every
+    waiting process's age keeps climbing, so a tie is resolved in favour of
+    whichever process has waited longest.
+
+(b) Aging is the explicit bonus item.
+    On every scheduling decision, age increases by one for each READY or
+    BLOCKED process (capped at 64 to avoid overflow). A waiting process
+    therefore climbs the ranking even if its base priority is low. When it is
+    finally dispatched its age is reset to 0. This is the textbook
+    anti-starvation mechanism and is visible in the shell: `ps` shows the AGE
+    column changing, and a low-priority worker eventually gets CPU despite
+    beta starting with priority 2.
+
+(c) Why cooperative switching.
+    The starter kernel has no IDT, PIC or PIT: boot.S executes `cli` and never
+    sets up interrupts. A preemptive timer scheduler would require remapping
+    the PIC, programming the PIT, installing an ISR frame in assembly and
+    switching stacks inside the interrupt handler. That is a large, risky
+    amount of new infrastructure and this environment has no QEMU binary to
+    test it with. A cooperative design still satisfies the core requirement
+    ("facilitate context switch"): processes call scheduler_yield() at a
+    well-defined point, the scheduler saves/restores full register state and
+    genuinely switches stacks. The design is documented as such, and
+    scheduler_yield() is the natural hook where a future PIT tick would call
+    in (a preemptive tick would simply decrement quantum_left and call
+    schedule()).
+
+(d) Why a separate idle PCB in the candidate set.
+    The idle process runs kmain's shell. If idle were never eligible, the
+    shell would never regain control after scheduler_start(). Giving it base
+    priority 1 and letting it age like everyone else means it is dispatched
+    periodically: the shell prompt returns, commands can be issued, and every
+    command ends with scheduler_yield() to hand the CPU back to workers.
+
+--------------------------------------------------------------------------------
+3. IMPLEMENTATION WALKTHROUGH
+--------------------------------------------------------------------------------
+pick_next() (static)
+  Starts from the idle PCB and walks the process table by SLOT (process_at),
+  considering only READY or CURRENT processes (BLOCKED and TERMINATED are
+  excluded). Keeps the candidate with the highest effective priority; among
+  equal scores the smaller pid wins. Walking slots rather than pids means a
+  process is still found after its pid has grown past MAX_PROCESSES, which is
+  reachable from the shell by creating and killing processes.
+
+schedule() (static) - one full scheduling pass
+  1. Age all READY and BLOCKED processes (including idle), capped at 64.
+  2. Choose the next process with pick_next(); fall back to idle if the table
+     yields nothing.
+  3. If next == current, simply refresh the quantum and return.
+  4. Move the outgoing process back to READY ONLY IF it is still CURRENT; a
+     process that terminated itself stays TERMINATED.
+  5. Mark the incoming process CURRENT, give it a fresh quantum, reset its
+     age and update `current`.
+  6. context_switch(&cur->esp, next->esp) performs the switch.
+  7. process_reap() runs AFTER the switch - important because the CPU is now
+     executing on the new process's stack, so the old stack can safely be
+     freed if that process had terminated.
+
+scheduler_start()
+  Marks idle CURRENT and calls schedule(). This switches to the first ready
+  process. It returns only when idle is dispatched again, at which point kmain
+  continues into its shell loop.
+
+scheduler_yield()
+  For a normal process: decrement quantum_left; if ticks remain, keep running;
+  otherwise call schedule(). For the idle process (pid 0): switch immediately,
+  so the shell never hogs the CPU while waiting for input.
+
+scheduler_set_quantum(n) / get_quantum()
+  A single global `quantum` (default 3) controls the length of a slice. It is
+  changeable at runtime with the shell command `quantum <n>`.
+
+context_switch.S
+  Saves EBP, EBX, ESI, EDI (callee-saved per the i386 C ABI), stores the
+  outgoing ESP into *old_esp_slot, loads the incoming ESP, pops the registers
+  in reverse and RETs into the incoming context's saved return address.
+  Caller-saved registers (EAX, ECX, EDX) need no saving because the C compiler
+  already treats them as clobbered across a function call.
+  Disassembly was inspected to confirm the push/pop order matches the frame
+  fabricated by process_create().
+
+--------------------------------------------------------------------------------
+4. CHECKLIST MAPPING
+--------------------------------------------------------------------------------
+  Clear policy ................ priority + aging, lowest-pid tie, rotation
+  Context switch .............. context_switch.S, real stack/register switch
+  Configurable time quantum ... scheduler_set_quantum() + `quantum` command
+  Aging ....................... per-PCB age field, incremented each pass
+
+--------------------------------------------------------------------------------
+5. FILES
+--------------------------------------------------------------------------------
+  src/scheduler.h - public API and context_switch prototype
+  src/scheduler.c - policy, aging, quantum, dispatch
+  src/context_switch.S - 16 instructions implementing the low-level switch
+
+--------------------------------------------------------------------------------
+6. VERIFICATION
+--------------------------------------------------------------------------------
+  * Assembles with `as --32`; disassembly matches the expected frame layout.
+  * Host harness confirmed quantum set/get, that a process created after the
+    table has recycled (pid > MAX_PROCESSES) is still found and scheduled by
+    slot, and that aging lifts the idle shell above priority-7 workers (log 05).
+  * Full runtime demonstration requires QEMU (`make run`), which is not
+    installed in this environment.

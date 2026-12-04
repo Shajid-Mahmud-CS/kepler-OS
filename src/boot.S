@@ -18,7 +18,19 @@ stack_top:
 start:
     cli                             /* disable interrupts */
     mov $stack_top, %esp           /* set up stack */
-    
+
+    /* Enable SSE. GCC compiles our memset/memcpy with SSE2 instructions
+     * (movd/punpcklbw/pshufd), but the CPU powers up with SSE disabled, so
+     * the first such instruction would raise #UD on real hardware or in QEMU.
+     * CR4.OSFXSR | CR4.OSXMMEXCPT turns the XMM registers on. */
+    mov %cr4, %eax
+    or  $0x600, %eax
+    mov %eax, %cr4
+    mov %cr0, %eax
+    and $0xFFFB, %eax              /* clear CR0.EM (bit 2): no x87 emulation */
+    or  $0x2, %eax                 /* set   CR0.MP (bit 1): monitor coprocessor */
+    mov %eax, %cr0
+
     /* Clear BSS section */
     mov $__bss_start, %edi
     mov $__bss_end, %ecx

@@ -1,0 +1,79 @@
+================================================================================
+LOG 00 - PROJECT SETUP AND REQUIREMENT ANALYSIS
+================================================================================
+Date        : 2026-11-26
+Scope       : Reading the assignment brief, choosing the source layout, checking
+              the toolchain, and preserving the provided starter code.
+
+--------------------------------------------------------------------------------
+1. WHAT I READ AND WHAT IT DEMANDS
+--------------------------------------------------------------------------------
+The brief (OS lab project.docx.md) says kacchiOS already boots and runs a Null
+Process with a serial I/O driver. The student must add exactly three components:
+
+  1. Memory manager   - allocate/free memory for processes.
+  2. Process manager  - process table, creation, state transition, termination.
+  3. Scheduler        - must facilitate context switch.
+
+The checklist adds weighted extras:
+  - Memory : stack + heap allocation (must), deallocation (good), optimized
+             allocation (bonus).
+  - Process: table/creation/transition/termination (must), utility functions
+             (good), more states + IPC (bonus).
+  - Scheduler: clear policy + context switch (must), configurable quantum
+             (good), aging (bonus).
+
+The required submission ZIP layout is:
+  src/ (all .c/.h + Makefile), docs/ (3 PDFs), video/ (demo), README.md
+
+--------------------------------------------------------------------------------
+2. WHY I REORGANISED THE FOLDERS
+--------------------------------------------------------------------------------
+The starter repository had every source file at its root, which does not match
+the submission format. I created src/, docs/, video/ and logs/ inside kacchiOS.
+
+I used `git mv` for every starter file instead of copy/delete so the existing
+git history stays attached to the files. The original code was treated as user
+work: nothing from boot.S, serial.c, serial.h or link.ld was deleted.
+
+The logs/ directory is not part of the submission ZIP; it exists because you
+explicitly asked for a log explaining the "why" of each process/component.
+
+--------------------------------------------------------------------------------
+3. TOOLCHAIN FINDINGS
+--------------------------------------------------------------------------------
+  gcc -m32 ...          works (gcc 15, i386 code generation available)
+  ld -m elf_i386        works (GNU ld 2.47)
+  as --32               works
+  qemu-system-i386      NOT installed; no passwordless sudo, so it could not be
+                        installed. Runtime boot testing therefore had to be
+                        replaced by build checks + host-side logic harnesses
+                        (see logs/05_build_and_verification.log).
+
+The original boot.S clears .bss with `rep stosb`, so a large static .bss is
+safe: the memory manager's 1 MiB heap is zeroed before kmain runs.
+
+--------------------------------------------------------------------------------
+4. DECISIONS THAT SHAPED THE REST OF THE PROJECT
+--------------------------------------------------------------------------------
+  * No multiboot memory map is available (the multiboot flags in boot.S are 0),
+    so the heap and stack pool are static arrays in .bss. This is deterministic
+    and needs no BIOS/UEFI memory discovery.
+  * Everything is 32-bit and freestanding: no libc, no stdint/stdbool headers.
+    types.h already provided the integer typedefs, so all new code uses them.
+  * Context switching is cooperative (explicit yield), not timer-preemptive:
+    the starter has no IDT, PIC or PIT, and without QEMU an interrupt-driven
+    switch could not be validated. The scheduler still has a real time quantum
+    and is structured so a PIT tick can be added later (see log 03).
+
+--------------------------------------------------------------------------------
+5. FILES TOUCHED IN THIS STEP
+--------------------------------------------------------------------------------
+  Moved:  boot.S, kernel.c, serial.c/h, string.c/h, io.h, types.h,
+          link.ld, Makefile  ->  src/
+  Added:  docs/, video/, logs/, and this log.
+
+--------------------------------------------------------------------------------
+6. STATUS
+--------------------------------------------------------------------------------
+  Structure prepared; starter code intact; design constraints recorded.
